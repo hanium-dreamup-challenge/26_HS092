@@ -1,0 +1,1380 @@
+import 'dart:async';
+import 'dart:math' as math;
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_screenutil/flutter_screenutil.dart';
+import 'package:audioplayers/audioplayers.dart';
+import 'package:record/record.dart';
+
+import '../main_shell.dart';
+import '../services/settings_api.dart';
+import '../services/session_store.dart';
+
+const Color _bg = Color(0xFFFBF6EE);
+const Color _brown = Color(0xFF936249);
+const Color _dark = Color(0xFF2F2521);
+const Color _muted = Color(0xFF7C6B61);
+const Color _line = Color(0xFFE8DCD2);
+const Color _softYellow = Color(0xFFFFF3D2);
+
+class VoiceRecordFlow extends StatefulWidget {
+  const VoiceRecordFlow({super.key, this.elderName});
+
+  /// 여는 쪽이 이미 아는 어르신 이름. 넘겨주면 안내 문구가 처음부터 이름을 단다.
+  final String? elderName;
+
+  @override
+  State<VoiceRecordFlow> createState() => _VoiceRecordFlowState();
+}
+
+class _VoiceRecordFlowState extends State<VoiceRecordFlow> {
+  final SettingsApi _api = SettingsApi();
+
+  int _step = 0;
+  int _recordedSeconds = 0;
+
+  /// 안내 문구에 쓸 어르신 이름. 못 받으면 문구에서 이름을 뺀다.
+  late String? _elderName = widget.elderName ?? SessionStore.elderName;
+
+  /// 이름을 받아오는 중인지. 그동안 문구를 비워둬야 '이야기해요' 가 떴다가
+  /// '김순자님과 이야기해요' 로 바뀌는 깜빡임이 없다. 기억해 둔 이름이 있으면
+  /// 기다리지 않는다.
+  late bool _nameLoading = _elderName == null;
+
+  @override
+  void initState() {
+    super.initState();
+    // 기억해 둔 이름이 바뀌었을 수도 있으니 넘겨받은 게 없으면 새로 받는다.
+    if (widget.elderName == null) _loadElderName();
+  }
+
+  Future<void> _loadElderName() async {
+    String? name;
+    try {
+      name = (await _api.myProfile()).mainUser?.name;
+    } catch (_) {
+      // 이름이 없어도 녹음은 할 수 있다.
+    }
+    if (!mounted) return;
+    setState(() {
+      // 못 받았으면 기억해 둔 이름을 그대로 둔다.
+      if (name != null && name.isNotEmpty) _elderName = name;
+      _nameLoading = false;
+    });
+  }
+
+  // 실제 녹음(record 패키지)이 붙으면 이 경로가 채워진다. 지금은 항상 null 이라
+  // 서버 업로드를 건너뛴다. 경로만 들어오면 아래 업로드→폴링이 그대로 동작한다.
+  Uint8List? _recordedAudio;
+  int? _voiceId;
+  bool _busy = false;
+  // 학습 상태: idle | training | ready | failed | timeout
+  String _enroll = 'idle';
+  String? _enrollError;
+  Timer? _poll;
+
+  @override
+  void dispose() {
+    _poll?.cancel();
+    super.dispose();
+  }
+
+  void _next() {
+    if (_step < 3) {
+      setState(() => _step++);
+    }
+  }
+
+  void _back() {
+    if (_step > 0) {
+      setState(() => _step--);
+    }
+  }
+
+  void _restartRecording() {
+    _poll?.cancel();
+    setState(() {
+      _step = 1;
+      _enroll = 'idle';
+      _enrollError = null;
+      _voiceId = null;
+    });
+  }
+
+  void _finishRecording(int seconds, Uint8List audio) {
+    setState(() {
+      _recordedSeconds = seconds;
+      _recordedAudio = audio;
+      _step = 2;
+    });
+  }
+
+  // 확인 화면 '완료' → 녹음 파일을 백엔드에 업로드하고 학습 상태를 폴링한다.
+  Future<void> _uploadAndPoll() async {
+    if (_busy) return;
+    final audio = _recordedAudio;
+    if (audio == null || audio.isEmpty) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('녹음 파일이 없어요. 다시 녹음해 주세요.')));
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      // 내 계정에 실제로 연결된 인형을 조회한다(deviceId 하드코딩 대신).
+      final profile = await _api.myProfile();
+      final deviceId = profile.mainUser?.deviceId;
+      if (deviceId == null) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('연결된 인형이 없어요. 인형을 먼저 등록해 주세요.')),
+        );
+        return;
+      }
+      final voice = await _api.registerVoiceBytes(
+        deviceId,
+        name: profile.name,
+        bytes: audio,
+      );
+      if (!mounted) return;
+      _voiceId = voice.voiceId;
+      // Fish fast 클로닝은 대개 응답에서 바로 ready 다. 아직이면 폴링으로 기다린다.
+      setState(() => _enroll = voice.status);
+      _next(); // 완료 화면으로
+      if (voice.status == 'training') _startPolling();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('음성 등록 실패: ${e.message}')));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('음성 등록 실패: $e')));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  // 학습 상태를 5초마다 조회. ready/failed 면 멈추고, 10분이면 타임아웃 처리.
+  void _startPolling() {
+    _poll?.cancel();
+    final started = DateTime.now();
+    _poll = Timer.periodic(const Duration(seconds: 5), (t) async {
+      final id = _voiceId;
+      if (id == null) {
+        t.cancel();
+        return;
+      }
+      if (DateTime.now().difference(started) > const Duration(minutes: 10)) {
+        t.cancel();
+        if (mounted) setState(() => _enroll = 'timeout');
+        return;
+      }
+      try {
+        final s = await _api.voiceStatus(id);
+        if (!mounted) {
+          t.cancel();
+          return;
+        }
+        if (s.isReady) {
+          t.cancel();
+          setState(() => _enroll = 'ready');
+        } else if (s.isFailed) {
+          t.cancel();
+          setState(() {
+            _enroll = 'failed';
+            _enrollError = s.errorMessage;
+          });
+        }
+      } catch (_) {
+        // 일시적 네트워크 오류는 다음 주기에 재시도.
+      }
+    });
+  }
+
+  void _goHome() {
+    Navigator.pushReplacement(
+      context,
+      MaterialPageRoute(builder: (_) => const MainShell()),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pages = [
+      VoiceIntroScreen(
+        onStart: _next,
+        elderName: _elderName,
+        nameLoading: _nameLoading,
+      ),
+      VoiceRecordingScreen(onBack: _back, onDone: _finishRecording),
+      VoiceCheckScreen(
+        onBack: _back,
+        onRetry: _restartRecording,
+        onComplete: _uploadAndPoll,
+        uploading: _busy,
+        durationSeconds: _recordedSeconds,
+        audio: _recordedAudio ?? Uint8List(0),
+      ),
+      VoiceCompleteScreen(
+        onBack: _back,
+        onConfirm: _goHome,
+        status: _enroll,
+        errorMessage: _enrollError,
+        onRetry: _restartRecording,
+      ),
+    ];
+
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 220),
+      child: pages[_step],
+    );
+  }
+}
+
+class VoiceIntroScreen extends StatelessWidget {
+  const VoiceIntroScreen({
+    super.key,
+    required this.onStart,
+    this.elderName,
+    this.nameLoading = false,
+  });
+
+  final VoidCallback onStart;
+
+  /// 연결된 어르신 이름. 못 받았으면 null.
+  final String? elderName;
+
+  /// 이름을 아직 받는 중이면 제목을 자리만 잡아두고 안 보이게 한다.
+  final bool nameLoading;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: _bg,
+      body: SafeArea(
+        child: _PhonePadding(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(height: 10.h),
+              const _Header(title: '내 목소리 등록'),
+              const Spacer(),
+              Center(
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    CircleAvatar(
+                      radius: 48.r,
+                      backgroundColor: const Color(0xFFEFD6C5),
+                      child: Icon(
+                        Icons.smart_toy_outlined,
+                        size: 48.sp,
+                        color: _brown,
+                      ),
+                    ),
+                    Positioned(
+                      right: -46.w,
+                      top: -8.h,
+                      child: Container(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: 12.w,
+                          vertical: 8.h,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(12.r),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.08),
+                              blurRadius: 14,
+                              offset: const Offset(0, 6),
+                            ),
+                          ],
+                        ),
+                        child: Text(
+                          '어머! 우리 딸\n목소리네',
+                          style: TextStyle(
+                            fontSize: 10.sp,
+                            height: 1.35,
+                            color: _brown,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              SizedBox(height: 42.h),
+              Center(
+                child: AnimatedOpacity(
+                  opacity: nameLoading ? 0 : 1,
+                  duration: const Duration(milliseconds: 150),
+                  child: Text(
+                    elderName == null
+                        ? '이 목소리로 인형이\n이야기해요'
+                        : '이 목소리로 인형이\n$elderName님과 이야기해요',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 21.sp,
+                      height: 1.28,
+                      fontWeight: FontWeight.w900,
+                      color: _dark,
+                    ),
+                  ),
+                ),
+              ),
+              SizedBox(height: 14.h),
+              Center(
+                child: Text(
+                  '예시 문장을 읽어주시면 인형이 내 목소리를 학습해서,\n가족들과 골라서 대화하는 것처럼 들려드려요.',
+                  textAlign: TextAlign.center,
+                  style: _body(),
+                ),
+              ),
+              const Spacer(),
+              _TipBox(),
+              SizedBox(height: 22.h),
+              _BottomButton(text: '녹음 시작하기', onTap: onStart),
+              SizedBox(height: 28.h),
+              const _HomeIndicator(),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class VoiceRecordingScreen extends StatefulWidget {
+  const VoiceRecordingScreen({
+    super.key,
+    required this.onBack,
+    required this.onDone,
+  });
+
+  final VoidCallback onBack;
+  final void Function(int seconds, Uint8List audio) onDone;
+
+  @override
+  State<VoiceRecordingScreen> createState() => _VoiceRecordingScreenState();
+}
+
+class _VoiceRecordingScreenState extends State<VoiceRecordingScreen> {
+  // 스트리밍 녹음은 PCM 만 지원한다. WAV 로 요청하면 안드로이드 쪽에서
+  // "Path not provided. Stream is not supported." 로 시작부터 실패한다.
+  // 그래서 PCM 으로 받아 두고, 저장할 때 WAV 헤더를 직접 붙인다.
+  static const _sampleRate = 44100;
+  static const _numChannels = 1;
+
+  final AudioRecorder _recorder = AudioRecorder();
+  final BytesBuilder _audioBytes = BytesBuilder(copy: false);
+  StreamSubscription<Uint8List>? _audioSubscription;
+  StreamSubscription<Amplitude>? _amplitudeSubscription;
+
+  /// 파형 막대에 쓰는 최근 입력 크기(0~1). 오래된 것부터 밀려난다.
+  final List<double> _levels = [];
+  Completer<void>? _audioDone;
+  Timer? _timer;
+  int _seconds = 0;
+  bool _isRecording = false;
+  bool _isStopping = false;
+  String? _recordingError;
+
+  /// 녹음용 대본.
+  ///
+  /// 낭독이 아니라 '말' 이 나와야 목소리가 제대로 담긴다. 그래서
+  ///  - 호칭을 넣지 않는다. '엄마' 로 시작하면 며느리·사위·손주에게는 남의
+  ///    말이 되어 읽는 순간 톤이 굳는다.
+  ///  - 실제 통화 흐름(인사 → 근황 → 물음 → 당부 → 마무리)을 따라간다.
+  ///    읽다 보면 말이 나오는 순서다.
+  ///  - '사랑해요' 같은 낯간지러운 말은 넣지 않는다. 소리 내 읽기 부담스러워
+  ///    끝맺음에서 목소리가 딱딱해진다.
+  ///  - 15초만 읽어도 되지만, 천천히 읽는 분도 끊기지 않게 넉넉히 쓴다.
+  ///    모자라면 늘어지거나 되풀이하게 되고, 그 부분에서 톤이 평평해진다.
+  static const _script =
+      '저예요. 그동안 잘 지내셨어요?\n\n'
+      '여기는 아침저녁으로 좀 쌀쌀해졌어요. 낮에는 또 볕이 좋고요. '
+      '이런 날씨에 감기 걸리기 딱 좋으니까, 얇은 거라도 하나 걸치고 계세요.\n\n'
+      '오늘 점심에 된장찌개를 먹었는데, 예전에 해주시던 그 맛이 자꾸 '
+      '생각나더라고요. 두부를 큼직하게 썰어 넣으셨잖아요. 그게 참 맛있었어요.\n\n'
+      '요즘 잠은 잘 주무세요? 새벽에 자꾸 깨시면, 낮에 조금이라도 걸으시는 게 '
+      '좋대요. 날 좋을 때 마당이라도 한 바퀴 돌고 오세요.\n\n'
+      '이번 주말에 시간 내서 한번 갈게요. 드시고 싶은 거 있으면 미리 '
+      '말씀해 주세요. 오는 길에 사 갈게요.\n\n'
+      '그럼 오늘도 잘 보내시고요. 이따 또 연락드릴게요.';
+
+  @override
+  void initState() {
+    super.initState();
+    _startRecording();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _audioSubscription?.cancel();
+    unawaited(_amplitudeSubscription?.cancel());
+    if (_isRecording) unawaited(_recorder.cancel());
+    unawaited(_recorder.dispose());
+    super.dispose();
+  }
+
+  Future<void> _startRecording() async {
+    try {
+      final allowed = await _recorder.hasPermission();
+      if (!allowed) {
+        if (mounted) setState(() => _recordingError = '마이크 권한이 필요합니다.');
+        return;
+      }
+
+      final stream = await _recorder.startStream(
+        const RecordConfig(
+          encoder: AudioEncoder.pcm16bits,
+          sampleRate: _sampleRate,
+          numChannels: _numChannels,
+        ),
+      );
+      _audioDone = Completer<void>();
+      _audioSubscription = stream.listen(
+        _audioBytes.add,
+        onError: (Object error) {
+          if (!(_audioDone?.isCompleted ?? true)) _audioDone!.complete();
+          if (mounted) setState(() => _recordingError = '녹음 중 오류가 발생했습니다.');
+        },
+        onDone: () {
+          if (!(_audioDone?.isCompleted ?? true)) _audioDone!.complete();
+        },
+      );
+      if (!mounted) return;
+      setState(() => _isRecording = true);
+
+      // 마이크로 들어오는 크기를 받아 파형을 실제로 움직인다.
+      _amplitudeSubscription = _recorder
+          .onAmplitudeChanged(const Duration(milliseconds: 120))
+          .listen((amplitude) {
+            if (!mounted) return;
+            // current 는 dBFS(-160~0). 사람 말소리는 대체로 -45dB 위에 걸린다.
+            final level = ((amplitude.current + 45) / 45).clamp(0.0, 1.0);
+            setState(() {
+              _levels.add(level);
+              if (_levels.length > kWaveformBars) _levels.removeAt(0);
+            });
+          });
+
+      _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) return;
+        setState(() => _seconds++);
+        if (_seconds >= 300) _stopRecording();
+      });
+    } catch (error) {
+      if (mounted) setState(() => _recordingError = '마이크를 시작할 수 없습니다: $error');
+    }
+  }
+
+  /// 16비트 PCM 앞에 44바이트 WAV(RIFF) 헤더를 붙인다.
+  Uint8List _wavFromPcm16(Uint8List pcm) {
+    const headerSize = 44;
+    const bitsPerSample = 16;
+    final byteRate = _sampleRate * _numChannels * bitsPerSample ~/ 8;
+    final blockAlign = _numChannels * bitsPerSample ~/ 8;
+
+    final out = Uint8List(headerSize + pcm.length);
+    final view = ByteData.view(out.buffer);
+
+    void ascii(int offset, String tag) {
+      for (var i = 0; i < tag.length; i++) {
+        out[offset + i] = tag.codeUnitAt(i);
+      }
+    }
+
+    ascii(0, 'RIFF');
+    view.setUint32(4, 36 + pcm.length, Endian.little);
+    ascii(8, 'WAVE');
+    ascii(12, 'fmt ');
+    view.setUint32(16, 16, Endian.little); // fmt 청크 길이
+    view.setUint16(20, 1, Endian.little); // 1 = PCM
+    view.setUint16(22, _numChannels, Endian.little);
+    view.setUint32(24, _sampleRate, Endian.little);
+    view.setUint32(28, byteRate, Endian.little);
+    view.setUint16(32, blockAlign, Endian.little);
+    view.setUint16(34, bitsPerSample, Endian.little);
+    ascii(36, 'data');
+    view.setUint32(40, pcm.length, Endian.little);
+
+    out.setRange(headerSize, out.length, pcm);
+    return out;
+  }
+
+  Future<void> _stopRecording() async {
+    if (!_isRecording || _isStopping) return;
+    setState(() => _isStopping = true);
+    _timer?.cancel();
+    await _amplitudeSubscription?.cancel();
+    _amplitudeSubscription = null;
+    try {
+      await _recorder.stop();
+      await _audioDone?.future.timeout(
+        const Duration(seconds: 2),
+        onTimeout: () {},
+      );
+      await _audioSubscription?.cancel();
+      final audio = _audioBytes.takeBytes();
+      if (!mounted) return;
+      if (audio.isEmpty) {
+        setState(() {
+          _isStopping = false;
+          _recordingError = '녹음된 소리가 없어요. 다시 시도해 주세요.';
+        });
+        return;
+      }
+      _isRecording = false;
+      // 서버에는 .wav 로 올라간다. 헤더 없는 PCM 을 그대로 보내면 못 읽는다.
+      widget.onDone(_seconds, _wavFromPcm16(audio));
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _isStopping = false;
+          _recordingError = '녹음을 저장하지 못했습니다: $error';
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final progress = (_seconds / 300).clamp(0.0, 1.0);
+
+    return Scaffold(
+      backgroundColor: _bg,
+      body: SafeArea(
+        child: _PhonePadding(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(height: 10.h),
+              _Header(title: '내 목소리 등록', onBack: widget.onBack),
+              SizedBox(height: 16.h),
+              Row(
+                children: [
+                  Text('15초 이상 읽어주세요', style: _caption()),
+                  const Spacer(),
+                  Text(
+                    '${_time(_seconds)} / 05:00',
+                    style: TextStyle(
+                      fontSize: 11.sp,
+                      color: _brown,
+                      fontWeight: FontWeight.w900,
+                    ),
+                  ),
+                ],
+              ),
+              SizedBox(height: 5.h),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(99.r),
+                child: LinearProgressIndicator(
+                  value: progress,
+                  minHeight: 5.h,
+                  backgroundColor: const Color(0xFFE5D7CB),
+                  valueColor: const AlwaysStoppedAnimation(_brown),
+                ),
+              ),
+              SizedBox(height: 14.h),
+              Container(
+                width: double.infinity,
+                padding: EdgeInsets.symmetric(horizontal: 12.w, vertical: 9.h),
+                decoration: BoxDecoration(
+                  color: _softYellow,
+                  borderRadius: BorderRadius.circular(10.r),
+                ),
+                child: Text(
+                  '끝까지 읽지 않아도 돼요. 15초 이상만 읽어주세요.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12.sp,
+                    color: _brown,
+                    fontWeight: FontWeight.w900,
+                  ),
+                ),
+              ),
+              SizedBox(height: 12.h),
+              Row(
+                children: [
+                  Text('고정 대본', style: _label()),
+                  SizedBox(width: 8.w),
+                  Text('일상 안부', style: _label(size: 13.sp)),
+                  const Spacer(),
+                ],
+              ),
+              SizedBox(height: 12.h),
+              Expanded(
+                child: Container(
+                  width: double.infinity,
+                  padding: EdgeInsets.all(18.w),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(12.r),
+                    border: Border.all(color: _line),
+                  ),
+                  child: SingleChildScrollView(
+                    physics: const BouncingScrollPhysics(),
+                    child: Text(
+                      _script,
+                      style: TextStyle(
+                        fontSize: 17.sp,
+                        height: 1.72,
+                        color: _dark,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              SizedBox(height: 12.h),
+              if (_recordingError != null) ...[
+                Text(
+                  _recordingError!,
+                  style: TextStyle(
+                    color: Colors.red.shade700,
+                    fontSize: 11.sp,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                SizedBox(height: 8.h),
+              ],
+              Row(
+                children: [
+                  Expanded(
+                    child: _Waveform(active: _isRecording, levels: _levels),
+                  ),
+                  SizedBox(width: 10.w),
+                  SizedBox(
+                    height: 54.h,
+                    child: ElevatedButton.icon(
+                      onPressed: _isRecording && !_isStopping
+                          ? _stopRecording
+                          : null,
+                      icon: Icon(Icons.stop, size: 13.sp),
+                      label: Text(_isStopping ? '저장 중' : '끝내기'),
+                      style: ElevatedButton.styleFrom(
+                        elevation: 0,
+                        backgroundColor: const Color(0xFFE8DCCF),
+                        foregroundColor: _brown,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12.r),
+                        ),
+                        textStyle: TextStyle(
+                          fontSize: 12.sp,
+                          fontWeight: FontWeight.w900,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              SizedBox(height: 22.h),
+              const _HomeIndicator(),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _time(int seconds) {
+    final minutes = seconds ~/ 60;
+    final remain = seconds % 60;
+    return '${minutes.toString().padLeft(2, '0')}:${remain.toString().padLeft(2, '0')}';
+  }
+}
+
+class VoiceCheckScreen extends StatefulWidget {
+  const VoiceCheckScreen({
+    super.key,
+    required this.onBack,
+    required this.onRetry,
+    required this.onComplete,
+    required this.durationSeconds,
+    required this.audio,
+    this.uploading = false,
+  });
+
+  final VoidCallback onBack;
+  final VoidCallback onRetry;
+  final VoidCallback onComplete;
+  final int durationSeconds;
+
+  /// 서버로 보내는 중(Fish 클로닝까지 기다림). 버튼을 막고 진행 중임을 보여준다.
+  final bool uploading;
+
+  /// 방금 녹음한 WAV. 여기서 그대로 재생한다.
+  final Uint8List audio;
+
+  @override
+  State<VoiceCheckScreen> createState() => _VoiceCheckScreenState();
+}
+
+class _VoiceCheckScreenState extends State<VoiceCheckScreen> {
+  final AudioPlayer _player = AudioPlayer();
+  StreamSubscription<void>? _completeSubscription;
+  bool _isPlaying = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // 끝까지 재생되면 버튼을 다시 '재생' 으로 돌린다.
+    _completeSubscription = _player.onPlayerComplete.listen((_) {
+      if (mounted) setState(() => _isPlaying = false);
+    });
+  }
+
+  @override
+  void dispose() {
+    unawaited(_completeSubscription?.cancel());
+    unawaited(_player.dispose());
+    super.dispose();
+  }
+
+  Future<void> _togglePlay() async {
+    if (widget.audio.isEmpty) return;
+    try {
+      if (_isPlaying) {
+        await _player.pause();
+        if (mounted) setState(() => _isPlaying = false);
+        return;
+      }
+      // 멈춘 지점부터 이어 듣고, 처음이거나 끝났으면 새로 재생한다.
+      if (_player.state == PlayerState.paused) {
+        await _player.resume();
+      } else {
+        await _player.play(BytesSource(widget.audio));
+      }
+      if (mounted) setState(() => _isPlaying = true);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _isPlaying = false);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('재생하지 못했어요: $error')));
+    }
+  }
+
+  String _time(int seconds) {
+    final minutes = seconds ~/ 60;
+    final remain = seconds % 60;
+    return '${minutes.toString().padLeft(2, '0')}:${remain.toString().padLeft(2, '0')}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: _bg,
+      body: SafeArea(
+        child: _PhonePadding(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(height: 10.h),
+              _Header(title: '확인', onBack: widget.onBack),
+              SizedBox(height: 42.h),
+              Text(
+                '잘 녹음되었어요',
+                style: TextStyle(
+                  fontSize: 20.sp,
+                  fontWeight: FontWeight.w900,
+                  color: _dark,
+                ),
+              ),
+              SizedBox(height: 8.h),
+              Text(
+                '${_time(widget.durationSeconds)} 동안 녹음됐어요.\n'
+                '들어보고 마음에 드시면 인형에게 목소리를 가르쳐주세요.',
+                style: _body(),
+              ),
+              const Spacer(),
+              Container(
+                padding: EdgeInsets.all(18.w),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(12.r),
+                  border: Border.all(color: _line),
+                ),
+                child: Row(
+                  children: [
+                    GestureDetector(
+                      onTap: _togglePlay,
+                      child: CircleAvatar(
+                        radius: 24.r,
+                        backgroundColor: _brown,
+                        child: Icon(
+                          _isPlaying ? Icons.pause : Icons.play_arrow,
+                          size: 26.sp,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                    SizedBox(width: 14.w),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('내 목소리 녹음', style: _label(size: 13.sp)),
+                          SizedBox(height: 2.h),
+                          Text(
+                            '${_time(widget.durationSeconds)} · 방금 전',
+                            style: _caption(),
+                          ),
+                          SizedBox(height: 12.h),
+                          _Waveform(active: _isPlaying),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              SizedBox(height: 36.h),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: widget.uploading ? null : widget.onRetry,
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: Size.fromHeight(56.h),
+                        foregroundColor: _brown,
+                        side: const BorderSide(color: _line),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8.r),
+                        ),
+                      ),
+                      child: const Text(
+                        '다시 녹음',
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.visible,
+                      ),
+                    ),
+                  ),
+                  SizedBox(width: 10.w),
+                  Expanded(
+                    flex: 2,
+                    child: _BottomButton(
+                      text: '이 목소리로\n인형이 말하게 하기',
+                      onTap: widget.onComplete,
+                      loading: widget.uploading,
+                      loadingText: '목소리 보내는 중…',
+                    ),
+                  ),
+                ],
+              ),
+              if (widget.uploading) ...[
+                SizedBox(height: 12.h),
+                Center(
+                  child: Text(
+                    '인형에게 목소리를 가르치고 있어요. 잠시만 기다려 주세요.',
+                    style: _caption(),
+                  ),
+                ),
+              ],
+              SizedBox(height: 28.h),
+              const _HomeIndicator(),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class VoiceCompleteScreen extends StatelessWidget {
+  const VoiceCompleteScreen({
+    super.key,
+    required this.onBack,
+    required this.onConfirm,
+    this.status = 'idle',
+    this.errorMessage,
+    this.onRetry,
+  });
+
+  final VoidCallback onBack;
+  final VoidCallback onConfirm;
+
+  /// 학습 상태: idle | training | ready | failed | timeout
+  final String status;
+  final String? errorMessage;
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final failed = status == 'failed';
+    final ready = status == 'ready';
+    final timeout = status == 'timeout';
+
+    final title = failed
+        ? '학습에 실패했어요'
+        : ready
+        ? '학습이 끝났어요'
+        : '잘 보냈어요';
+
+    final body = failed
+        ? (errorMessage != null && errorMessage!.isNotEmpty
+              ? errorMessage!
+              : '다시 한 번 녹음해 주세요.')
+        : ready
+        ? '이제 인형이 이 목소리로 이야기해요.'
+        : timeout
+        ? '학습이 아직 진행 중이에요.\n조금 뒤 인형 앱에서 확인해 주세요.'
+        : '내 목소리를 인형이 학습하는 데 몇 분 정도가 걸려요.\n다 끝나면 인형 앱으로 알려드릴게요.';
+
+    final chip = failed
+        ? '다시 녹음이 필요해요'
+        : ready
+        ? '내 목소리 준비 완료'
+        : timeout
+        ? '학습이 진행 중이에요'
+        : '이제 내 목소리를 배우는 중이에요';
+
+    return Scaffold(
+      backgroundColor: _bg,
+      body: SafeArea(
+        child: _PhonePadding(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(height: 10.h),
+              _Header(title: '내 목소리 등록', onBack: onBack),
+              const Spacer(),
+              Center(child: _SuccessMark()),
+              SizedBox(height: 34.h),
+              Center(
+                child: Text(
+                  title,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 24.sp,
+                    fontWeight: FontWeight.w900,
+                    color: _dark,
+                  ),
+                ),
+              ),
+              SizedBox(height: 20.h),
+              Center(
+                child: Text(body, textAlign: TextAlign.center, style: _body()),
+              ),
+              SizedBox(height: 18.h),
+              Center(
+                child: Container(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: 14.w,
+                    vertical: 8.h,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(99.r),
+                    border: Border.all(color: _line),
+                  ),
+                  child: Text(chip, style: _tiny(color: _brown)),
+                ),
+              ),
+              const Spacer(),
+              if (failed && onRetry != null) ...[
+                _BottomButton(text: '다시 녹음하기', onTap: onRetry!),
+                SizedBox(height: 10.h),
+                TextButton(
+                  onPressed: onConfirm,
+                  child: Text('나중에 할게요', style: _tiny(color: _muted)),
+                ),
+              ] else
+                _BottomButton(text: '알겠어요', onTap: onConfirm),
+              SizedBox(height: 22.h),
+              const _HomeIndicator(),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PhonePadding extends StatelessWidget {
+  const _PhonePadding({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.symmetric(horizontal: 22.w),
+      child: child,
+    );
+  }
+}
+
+class _Header extends StatelessWidget {
+  const _Header({required this.title, this.onBack});
+
+  final String title;
+  final VoidCallback? onBack;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 40.h,
+      child: Row(
+        children: [
+          IconButton(
+            tooltip: '뒤로 가기',
+            onPressed:
+                onBack ??
+                () => Navigator.of(context, rootNavigator: true)
+                    .pushAndRemoveUntil(
+                      MaterialPageRoute(builder: (_) => const MainShell()),
+                      (_) => false,
+                    ),
+            icon: Icon(Icons.chevron_left, size: 28.sp, color: _dark),
+            padding: EdgeInsets.zero,
+            constraints: BoxConstraints(minWidth: 44.w, minHeight: 40.h),
+          ),
+          Expanded(
+            child: Text(
+              title,
+              style: TextStyle(
+                fontSize: 16.sp,
+                fontWeight: FontWeight.w900,
+                color: _dark,
+              ),
+            ),
+          ),
+          SizedBox(width: 34.w),
+        ],
+      ),
+    );
+  }
+}
+
+class _TipBox extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    final tips = ['조용한 곳에서 녹음해주세요', '천천히 또박또박 읽어주세요', '15초 정도면 충분해요'];
+
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.symmetric(horizontal: 16.w, vertical: 14.h),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12.r),
+        border: Border.all(color: _line),
+      ),
+      child: Column(
+        children: List.generate(tips.length, (index) {
+          return Padding(
+            padding: EdgeInsets.symmetric(vertical: 5.h),
+            child: Row(
+              children: [
+                CircleAvatar(
+                  radius: 13.r,
+                  backgroundColor: _softYellow,
+                  child: Text(
+                    '${index + 1}',
+                    style: TextStyle(
+                      fontSize: 11.sp,
+                      color: _brown,
+                      fontWeight: FontWeight.w900,
+                    ),
+                  ),
+                ),
+                SizedBox(width: 12.w),
+                Text(
+                  tips[index],
+                  style: TextStyle(
+                    fontSize: 12.sp,
+                    color: _dark,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          );
+        }),
+      ),
+    );
+  }
+}
+
+/// 파형 막대 개수. 녹음 화면이 이 개수만큼만 최근 값을 들고 있는다.
+const int kWaveformBars = 22;
+
+class _Waveform extends StatefulWidget {
+  const _Waveform({required this.active, this.levels});
+
+  /// 녹음 중이거나 재생 중이면 true.
+  final bool active;
+
+  /// 0~1 로 정규화된 최근 입력 크기. 비어 있으면 스스로 움직인다.
+  final List<double>? levels;
+
+  @override
+  State<_Waveform> createState() => _WaveformState();
+}
+
+class _WaveformState extends State<_Waveform>
+    with SingleTickerProviderStateMixin {
+  /// 막대마다 다른 높이를 주기 위한 기준 높이.
+  static const List<double> _idle = [
+    16.0,
+    26.0,
+    12.0,
+    30.0,
+    20.0,
+    34.0,
+    18.0,
+    24.0,
+    38.0,
+    22.0,
+    14.0,
+    31.0,
+    20.0,
+    28.0,
+    16.0,
+    35.0,
+    21.0,
+    27.0,
+    13.0,
+    30.0,
+    18.0,
+    25.0,
+  ];
+
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  );
+
+  /// 마이크 값이 없는데 재생 중이면 파형을 시간에 따라 흔든다.
+  bool get _shouldAnimate =>
+      widget.active && (widget.levels == null || widget.levels!.isEmpty);
+
+  @override
+  void initState() {
+    super.initState();
+    if (_shouldAnimate) _controller.repeat();
+  }
+
+  @override
+  void didUpdateWidget(covariant _Waveform oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_shouldAnimate) {
+      if (!_controller.isAnimating) _controller.repeat();
+    } else if (_controller.isAnimating) {
+      _controller.stop();
+      _controller.value = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  /// 막대를 왼쪽에서 오른쪽으로 흐르는 파도처럼 만든다.
+  double _animated(int i, double t) {
+    final wave = (math.sin((t - i * 0.06) * 2 * math.pi) + 1) / 2;
+    return 4.0 + (_idle[i] - 4.0) * (0.25 + 0.75 * wave);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final live = widget.levels;
+    final hasLive = live != null && live.isNotEmpty;
+
+    return SizedBox(
+      height: 48.h,
+      child: AnimatedBuilder(
+        animation: _controller,
+        builder: (context, _) {
+          // 녹음 중이면 실제 입력 크기로, 재생 중이면 파도로, 아니면 고정 막대로 그린다.
+          final bars = hasLive
+              ? [
+                  // 최근 값이 오른쪽에 오도록 왼쪽을 낮은 값으로 채운다.
+                  for (var i = 0; i < kWaveformBars - live.length; i++) 4.0,
+                  for (final level in live) 4.0 + level * 36.0,
+                ]
+              : [
+                  for (var i = 0; i < kWaveformBars; i++)
+                    _shouldAnimate ? _animated(i, _controller.value) : _idle[i],
+                ];
+
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              for (var i = 0; i < bars.length; i++)
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.center,
+                    child: Container(
+                      width: 3.w,
+                      height: bars[i].h,
+                      margin: EdgeInsets.symmetric(horizontal: 1.w),
+                      decoration: BoxDecoration(
+                        color: widget.active || i < 11
+                            ? _brown
+                            : const Color(0xFFE9DED3),
+                        borderRadius: BorderRadius.circular(99.r),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _SuccessMark extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 132.w,
+      height: 132.w,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: const Color(0xFFFFE9B0).withValues(alpha: 0.45),
+      ),
+      child: Center(
+        child: Container(
+          width: 106.w,
+          height: 106.w,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: const Color(0xFFFFE9B0).withValues(alpha: 0.75),
+          ),
+          child: Center(
+            child: Container(
+              width: 84.w,
+              height: 84.w,
+              decoration: const BoxDecoration(
+                shape: BoxShape.circle,
+                color: Color(0xFFFFF4CF),
+              ),
+              child: Icon(Icons.check, size: 46.sp, color: _brown),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _BottomButton extends StatelessWidget {
+  const _BottomButton({
+    required this.text,
+    required this.onTap,
+    this.loading = false,
+    this.loadingText,
+  });
+
+  final String text;
+  final VoidCallback onTap;
+
+  /// true 면 눌리지 않고 스피너와 [loadingText] 를 보여준다.
+  final bool loading;
+  final String? loadingText;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = TextStyle(
+      fontSize: 14.sp,
+      height: 1.25,
+      fontWeight: FontWeight.w900,
+    );
+    return SizedBox(
+      width: double.infinity,
+      height: 56.h,
+      child: ElevatedButton(
+        onPressed: loading ? null : onTap,
+        style: ElevatedButton.styleFrom(
+          elevation: 0,
+          backgroundColor: _brown,
+          foregroundColor: Colors.white,
+          disabledBackgroundColor: _brown.withValues(alpha: 0.75),
+          disabledForegroundColor: Colors.white,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(8.r),
+          ),
+        ),
+        child: loading
+            ? Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  SizedBox(
+                    width: 16.w,
+                    height: 16.w,
+                    child: const CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  ),
+                  SizedBox(width: 10.w),
+                  Flexible(child: Text(loadingText ?? text, style: style)),
+                ],
+              )
+            : Text(text, textAlign: TextAlign.center, style: style),
+      ),
+    );
+  }
+}
+
+class _HomeIndicator extends StatelessWidget {
+  const _HomeIndicator();
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Container(
+        width: 58.w,
+        height: 3.h,
+        margin: EdgeInsets.only(bottom: 5.h),
+        decoration: BoxDecoration(
+          color: const Color(0xFFC7B8AE),
+          borderRadius: BorderRadius.circular(99),
+        ),
+      ),
+    );
+  }
+}
+
+TextStyle _body() {
+  return TextStyle(
+    fontSize: 12.sp,
+    height: 1.55,
+    color: _muted,
+    fontWeight: FontWeight.w600,
+  );
+}
+
+TextStyle _caption() {
+  return TextStyle(
+    fontSize: 10.sp,
+    height: 1.35,
+    color: _muted,
+    fontWeight: FontWeight.w600,
+  );
+}
+
+TextStyle _label({double? size}) {
+  return TextStyle(
+    fontSize: size ?? 11.sp,
+    color: _dark,
+    fontWeight: FontWeight.w900,
+  );
+}
+
+TextStyle _tiny({required Color color}) {
+  return TextStyle(fontSize: 10.sp, color: color, fontWeight: FontWeight.w800);
+}
