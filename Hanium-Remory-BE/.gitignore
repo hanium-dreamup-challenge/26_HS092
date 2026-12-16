@@ -1,0 +1,12 @@
+.env
+.env.prod*
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+*.db
+.DS_Store
+
+# 개인 작업 메모
+next.md
